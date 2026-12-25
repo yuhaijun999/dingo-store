@@ -304,6 +304,7 @@ bool HandlePreCreateRegionSplit(const pb::raft::SplitRequest &request, store::Re
 
   // Set txn apply max ts
   to_region->SetTxnAccessMaxTs(from_region->TxnAccessMaxTs());
+  const int64_t split_gc_sp = from_region->TxnGcSafePointTs();
 
   // Note: full heartbeat do not report region metrics when the region is in SPLITTING or MERGING
   store_region_meta->UpdateState(to_region, pb::common::StoreRegionState::SPLITTING);
@@ -313,12 +314,22 @@ bool HandlePreCreateRegionSplit(const pb::raft::SplitRequest &request, store::Re
   to_region->UpdateLastSplitTimestamp();
   from_region->UpdateLastSplitTimestamp();
 
-  // set child region version/range/state
-  store_region_meta->UpdateEpochVersionAndRange(to_region, to_region->Epoch().version() + 1, to_range, "split child");
+  // Atomically persist child & parent epoch/range together with inherited txn GC safe point before publishing.
+  if (!store_region_meta->UpdateEpochVersionRangeAndTxnGcSafePoint(
+          to_region, to_region->Epoch().version() + 1, to_range, split_gc_sp, "split child")) {
+    DINGO_LOG(ERROR) << fmt::format(
+        "[split.spliting][job_id({}).region({}->{})] persist child region epoch/range/gc_safe_point failed",
+        request.job_id(), from_region->Id(), to_region->Id());
+    return false;
+  }
 
-  // set parent region version/range/state
-  store_region_meta->UpdateEpochVersionAndRange(from_region, from_region->Epoch().version() + 1, from_range,
-                                                "split parent");
+  if (!store_region_meta->UpdateEpochVersionRangeAndTxnGcSafePoint(
+          from_region, from_region->Epoch().version() + 1, from_range, split_gc_sp, "split parent")) {
+    DINGO_LOG(ERROR) << fmt::format(
+        "[split.spliting][job_id({}).region({}->{})] persist parent region epoch/range/gc_safe_point failed",
+        request.job_id(), from_region->Id(), to_region->Id());
+    return false;
+  }
 
   DINGO_LOG(INFO) << fmt::format(
       "[split.spliting][job_id({}).region({}->{})] splited, child region({}/{}) parent region({}/{})", request.job_id(),
@@ -569,13 +580,29 @@ bool HandlePostCreateRegionSplit(const pb::raft::SplitRequest &request, store::R
 
   // Set txn apply max ts
   child_region->SetTxnAccessMaxTs(parent_region->TxnAccessMaxTs());
+  const int64_t split_gc_sp = parent_region->TxnGcSafePointTs();
+  if (split_gc_sp > 0) {
+    auto sp_st = child_region->PersistTxnGcSafePointTs(nullptr, split_gc_sp);
+    if (!sp_st.ok()) {
+      DINGO_LOG(ERROR) << fmt::format(
+          "[split.spliting][job_id({}).region({}->{})] persist child txn GC safe point {} failed: {}",
+          request.job_id(), parent_region_id, child_region_id, split_gc_sp, sp_st.error_str());
+      child_region->SetState(pb::common::StoreRegionState::STANDBY);
+      return false;
+    }
+  }
 
   // Set parent/child range/epoch
   pb::common::Range parent_range;
   parent_range.set_start_key(request.split_key());
   parent_range.set_end_key(old_parent_range.end_key());
-  store_region_meta->UpdateEpochVersionAndRange(parent_region, parent_region->Epoch().version() + 1, parent_range,
-                                                "split parent");
+  if (!store_region_meta->UpdateEpochVersionRangeAndTxnGcSafePoint(
+          parent_region, parent_region->Epoch().version() + 1, parent_range, split_gc_sp, "split parent")) {
+    DINGO_LOG(ERROR) << fmt::format(
+        "[split.spliting][job_id({}).region({}->{})] persist parent epoch/range/gc_safe_point failed",
+        request.job_id(), parent_region_id, child_region_id);
+    return false;
+  }
   // store_region_meta->UpdateEpochVersionAndRange(child_region, child_region->Epoch().version() + 1, child_range,
   //                                               "child parent");
 
@@ -944,6 +971,8 @@ int CommitMergeHandler::Handle(std::shared_ptr<Context>, store::RegionPtr target
 
   store_region_meta->UpdateState(source_region, pb::common::StoreRegionState::MERGING);
 
+  const int64_t merged_txn_gc_sp = std::max(target_region->TxnGcSafePointTs(), source_region->TxnGcSafePointTs());
+
   {
     auto old_target_range = target_region->Range(false);
     // Set target region range and epoch
@@ -961,7 +990,15 @@ int CommitMergeHandler::Handle(std::shared_ptr<Context>, store::RegionPtr target
     }
     int64_t new_version = std::max(request.source_region_epoch().version(), target_region->Epoch().version()) + 1;
 
-    store_region_meta->UpdateEpochVersionAndRange(target_region, new_version, new_range, "merge target");
+    // Atomically persist target_region's expanded range/epoch AND merged_txn_gc_sp in a single meta batch and publish
+    // merged_txn_gc_sp into memory BEFORE expanding target_region's range.
+    if (!store_region_meta->UpdateEpochVersionRangeAndTxnGcSafePoint(target_region, new_version, new_range,
+                                                                     merged_txn_gc_sp, "merge target")) {
+      DINGO_LOG(ERROR) << fmt::format(
+          "[merge.merging][job_id({}).region({}/{})] persist merged target epoch/range/gc_safe_point({}) failed",
+          request.job_id(), source_region->Id(), target_region->Id(), merged_txn_gc_sp);
+      return -1;
+    }
   }
 
   {
@@ -971,7 +1008,13 @@ int CommitMergeHandler::Handle(std::shared_ptr<Context>, store::RegionPtr target
     int64_t new_version = source_region->Epoch().version() + 1;
     pb::common::Range new_range = source_region->Range(false);
     new_range.set_start_key(Helper::GenMaxStartKey());
-    store_region_meta->UpdateEpochVersionAndRange(source_region, new_version, new_range, "merge source");
+    if (!store_region_meta->UpdateEpochVersionRangeAndTxnGcSafePoint(
+            source_region, new_version, new_range, source_region->TxnGcSafePointTs(), "merge source")) {
+      DINGO_LOG(ERROR) << fmt::format(
+          "[merge.merging][job_id({}).region({}/{})] persist merged source epoch/range failed", request.job_id(),
+          source_region->Id(), target_region->Id());
+      return -1;
+    }
   }
 
   // Set apply max ts

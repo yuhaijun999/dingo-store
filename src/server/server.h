@@ -52,6 +52,7 @@ namespace dingodb {
 
 class Server {
   friend class DingoSnapshotReaderTest;
+  friend class TxnOrphanLockBugTest;
 
  public:
   static Server& GetInstance();
@@ -161,13 +162,16 @@ class Server {
   std::shared_ptr<CoordinatorInteraction> GetCoordinatorInteractionIncr();
 
   std::shared_ptr<RawEngine> GetRawEngine(pb::common::RawEngine type);
+  std::shared_ptr<RawEngine> TryGetRawEngine(pb::common::RawEngine type);
   std::shared_ptr<Engine> GetEngine(pb::common::StorageEngine store_engine_type);
 
   std::shared_ptr<RaftStoreEngine> GetRaftStoreEngine();
   std::shared_ptr<MonoStoreEngine> GetMonoStoreEngine();
 
   std::shared_ptr<MetaReader> GetMetaReader();
+  std::shared_ptr<MetaReader> TryGetMetaReader();
   std::shared_ptr<MetaWriter> GetMetaWriter();
+  std::shared_ptr<MetaWriter> TryGetMetaWriter();
 
   wal::LogStoragePtr GetRaftLogStorage();
 

@@ -140,6 +140,14 @@ butil::Status MonoStoreEngine::Write(std::shared_ptr<Context> ctx, std::shared_p
     return butil::Status(pb::error::EREGION_NOT_FOUND, fmt::format("Not found region metrics {}", region->Id()));
   }
   DINGO_LOG(INFO) << fmt::format("[mono.engine][region({})] rocksengine write.", region->Id());
+  const int64_t lock_create_start_ts = (ctx != nullptr) ? ctx->TxnLockCreateStartTs() : 0;
+  if (lock_create_start_ts > 0) {
+    auto fence_st = region->BeginTxnLockCreateWrite(lock_create_start_ts);
+    if (!fence_st.ok()) {
+      return fence_st;
+    }
+  }
+  DEFER(if (lock_create_start_ts > 0) region->EndTxnLockCreateWrite(lock_create_start_ts));
   RawEnginePtr raw_engine = GetRawEngine(region->GetRawEngineType());
   auto event = std::make_shared<SmApplyEvent>();
   auto raft_cmd = dingodb::GenRaftCmdRequest(ctx, write_data);
@@ -183,6 +191,14 @@ butil::Status MonoStoreEngine::AsyncWrite(std::shared_ptr<Context> ctx, std::sha
     return butil::Status(pb::error::EREGION_NOT_FOUND, fmt::format("Not found region metrics {}", region->Id()));
   }
   DINGO_LOG(INFO) << fmt::format("[mono.engine][region({})] rocksengine async write.", region->Id());
+  const int64_t lock_create_start_ts = (ctx != nullptr) ? ctx->TxnLockCreateStartTs() : 0;
+  if (lock_create_start_ts > 0) {
+    auto fence_st = region->BeginTxnLockCreateWrite(lock_create_start_ts);
+    if (!fence_st.ok()) {
+      return fence_st;
+    }
+  }
+  DEFER(if (lock_create_start_ts > 0) region->EndTxnLockCreateWrite(lock_create_start_ts));
   ctx->SetWriteCb(write_cb);
   RawEnginePtr raw_engine = GetRawEngine(region->GetRawEngineType());
   auto event = std::make_shared<SmApplyEvent>();
@@ -654,10 +670,10 @@ butil::Status MonoStoreEngine::TxnWriter::TxnPrewrite(
     const std::string& primary_lock, int64_t start_ts, int64_t lock_ttl, int64_t txn_size, bool try_one_pc,
     int64_t min_commit_ts, int64_t max_commit_ts, const std::vector<int64_t>& pessimistic_checks,
     const std::map<int64_t, int64_t>& for_update_ts_checks, const std::map<int64_t, std::string>& lock_extra_datas,
-    const std::vector<std::string>& secondaries) {
+    const std::vector<std::string>& secondaries, bool use_async_commit) {
   return TxnEngineHelper::Prewrite(txn_writer_raw_engine_, mono_engine_, ctx, region, mutations, primary_lock, start_ts,
                                    lock_ttl, txn_size, try_one_pc, min_commit_ts, max_commit_ts, pessimistic_checks,
-                                   for_update_ts_checks, lock_extra_datas, secondaries);
+                                   for_update_ts_checks, lock_extra_datas, secondaries, use_async_commit);
 }
 
 butil::Status MonoStoreEngine::TxnWriter::TxnCommit(std::shared_ptr<Context> ctx, store::RegionPtr region,

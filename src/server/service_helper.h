@@ -17,6 +17,8 @@
 
 #include <cstdint>
 #include <fstream>
+#include <functional>
+#include <memory>
 #include <string>
 #include <string_view>
 
@@ -42,13 +44,15 @@ using LatchContextPtr = std::shared_ptr<LatchContext>;
 
 class LatchContext {
  public:
-  LatchContext(store::RegionPtr region, const std::vector<std::string>& keys) : region_(region), lock_(keys) {}
+  LatchContext(store::RegionPtr region, const std::vector<std::string>& keys)
+      : region_(region), keys_(keys), lock_(keys) {}
 
   static LatchContextPtr New(store::RegionPtr region, const std::vector<std::string>& keys) {
     return std::make_shared<LatchContext>(region, keys);
   }
 
   store::RegionPtr GetRegion() const { return region_; }
+  const std::vector<std::string>& Keys() const { return keys_; }
 
   uint64_t Cid() const { return (uint64_t)&sync_cond_; }
   Lock* GetLock() { return &lock_; };
@@ -57,6 +61,7 @@ class LatchContext {
 
  private:
   store::RegionPtr region_;
+  std::vector<std::string> keys_;
   Lock lock_;
   BthreadCond sync_cond_;
 };
@@ -88,6 +93,14 @@ class ServiceHelper {
 
   static void LatchesAcquire(LatchContext& latch_ctx, bool is_txn);
   static void LatchesRelease(LatchContext& latch_ctx);
+  static std::vector<std::string> BuildTxnMutationLatchKeys(
+      store::RegionPtr region, const google::protobuf::RepeatedPtrField<pb::store::Mutation>& mutations,
+      const std::string& primary_lock, std::vector<std::string>* mutation_keys_out = nullptr);
+  static butil::Status AcquireLatchesWithInRegionPrimaries(RawEnginePtr raw_engine, store::RegionPtr region,
+                                                           const std::vector<std::string>& explicit_keys,
+                                                           std::unique_ptr<LatchContext>& latch_ctx_out);
+  static void SetLatchBeforeFirstAcquireHookForTest(std::function<void()> hook);
+  static void SetLatchOnBlockedHookForTest(std::function<void(const std::vector<std::string>&)> hook);
 
   static void DumpRequest(const std::string& name, const google::protobuf::Message* request);
   static void DumpResponse(const std::string& name, const google::protobuf::Message* response);

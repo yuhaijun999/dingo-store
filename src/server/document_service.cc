@@ -1407,11 +1407,9 @@ void DoDocumentTxnPessimisticLock(StoragePtr storage, google::protobuf::RpcContr
     return;
   }
 
-  // check latches
-  std::vector<std::string> keys_for_lock;
-  for (const auto& mutation : request->mutations()) {
-    keys_for_lock.push_back(mutation.key());
-  }
+  // check latches (use encoded mutation.key() plus in-region primary_lock, consistent with STORE)
+  std::vector<std::string> keys_for_lock =
+      ServiceHelper::BuildTxnMutationLatchKeys(region, request->mutations(), request->primary_lock());
 
   LatchContext latch_ctx(region, keys_for_lock);
   ServiceHelper::LatchesAcquire(latch_ctx, true);
@@ -1670,15 +1668,15 @@ void DoTxnPrewriteDocument(StoragePtr storage, google::protobuf::RpcController* 
     return;
   }
 
-  // check latches
-  std::vector<std::string> keys_for_lock;
-  for (const auto& mutation : request->mutations()) {
-    keys_for_lock.push_back(std::to_string(mutation.document().id()));
-  }
+  // check latches (use encoded mutation.key() plus in-region primary_lock, consistent with STORE)
+  std::vector<std::string> mutation_keys;
+  std::vector<std::string> keys_for_lock =
+      ServiceHelper::BuildTxnMutationLatchKeys(region, request->mutations(), request->primary_lock(), &mutation_keys);
 
   LatchContext latch_ctx(region, keys_for_lock);
   ServiceHelper::LatchesAcquire(latch_ctx, true);
   DEFER(ServiceHelper::LatchesRelease(latch_ctx));
+  DEFER(region->UnlockKeys(mutation_keys));
 
   auto ctx = std::make_shared<Context>(cntl, is_sync ? nullptr : done_guard.release(), request, response);
   ctx->SetRegionId(request->context().region_id());
@@ -1726,7 +1724,7 @@ void DoTxnPrewriteDocument(StoragePtr storage, google::protobuf::RpcController* 
   status = storage->TxnPrewrite(ctx, region, mutations, request->primary_lock(), request->start_ts(),
                                 request->lock_ttl(), request->txn_size(), request->try_one_pc(),
                                 request->min_commit_ts(), request->max_commit_ts(), pessimistic_checks,
-                                for_update_ts_checks, lock_extra_datas, secondaries);
+                                for_update_ts_checks, lock_extra_datas, secondaries, request->use_async_commit());
 
   if (!status.ok()) {
     ServiceHelper::SetError(response->mutable_error(), status.error_code(), status.error_str());

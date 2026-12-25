@@ -21,7 +21,9 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -35,6 +37,7 @@
 #include "document/document_index.h"
 #include "engine/concurrency_manager.h"
 #include "engine/gc_safe_point.h"
+#include "engine/raw_engine.h"
 #include "meta/meta_reader.h"
 #include "meta/meta_writer.h"
 #include "meta/transform_kv_able.h"
@@ -137,6 +140,7 @@ class Region {
   void SetParentId(int64_t region_id);
 
   int64_t PartitionId();
+  int64_t TenantId();
 
   int64_t SnapshotEpochVersion();
 
@@ -198,6 +202,32 @@ class Region {
   }
   int64_t TxnAccessMaxTs() { return txn_access_max_ts_.load(std::memory_order_acquire); }
 
+  void UpdateTxnGcSafePointTs(int64_t ts) {
+    if (ts <= 0) return;
+    int64_t cur = txn_gc_safe_point_ts_.load(std::memory_order_acquire);
+    while (ts > cur && !txn_gc_safe_point_ts_.compare_exchange_weak(cur, ts, std::memory_order_acq_rel)) {
+    }
+  }
+  int64_t TxnGcSafePointTs() const { return txn_gc_safe_point_ts_.load(std::memory_order_acquire); }
+
+  static std::string GenTxnGcSafePointMetaKey(int64_t region_id);
+  static bool ParseTxnGcSafePointValue(std::string_view raw, int64_t& ts_out);
+  butil::Status PersistTxnGcSafePointTs(std::shared_ptr<RawEngine> raw_engine, int64_t safe_point_ts);
+  bool RecoverTxnGcSafePointTs(std::shared_ptr<RawEngine> raw_engine = nullptr,
+                               MetaReaderPtr meta_reader = nullptr);
+  bool HasTxnGcSafePointRecoveryFailed() const {
+    return txn_gc_safe_point_recovery_failed_.load(std::memory_order_acquire);
+  }
+  void MarkTxnGcSafePointRecoveryFailed(bool failed) {
+    txn_gc_safe_point_recovery_failed_.store(failed, std::memory_order_release);
+  }
+
+  butil::Status ValidateNewLockGcSafePoint(int64_t start_ts);
+  butil::Status BeginTxnLockCreateWrite(int64_t start_ts);
+  void EndTxnLockCreateWrite(int64_t start_ts);
+  butil::Status PrepareGcSnapshotWithFence(std::shared_ptr<RawEngine> raw_engine, int64_t safe_point_ts,
+                                           std::shared_ptr<Snapshot>& snapshot_out);
+
   // memory_lock_manager
   void LockKey(const std::string& key, ConcurrencyManager::LockEntryPtr lock_entry);
   void UnlockKeys(const std::vector<std::string>& keys);
@@ -217,6 +247,11 @@ class Region {
   std::atomic<int64_t> raw_applied_max_ts_{0};
 
   std::atomic<int64_t> txn_access_max_ts_{0};
+  std::atomic<int64_t> txn_gc_safe_point_ts_{0};
+  std::atomic<bool> txn_gc_safe_point_recovery_failed_{false};
+  bthread_mutex_t gc_fence_mutex_;
+  bthread_cond_t gc_fence_cond_;
+  std::multiset<int64_t> inflight_lock_create_ts_;
 
   pb::raft::SplitStrategy split_strategy_{};
 
@@ -278,6 +313,7 @@ class RegionChangeRecorder : public TransformKvAble {
  private:
   std::shared_ptr<pb::common::KeyValue> TransformToKv(std::any obj) override;
   void TransformFromKv(const std::vector<pb::common::KeyValue>& kvs) override;
+  bool LoadRegionsFromKv(const std::vector<pb::common::KeyValue>& kvs);
 
   bool IsExist(int64_t job_id);
   void Upsert(const pb::store_internal::RegionChangeRecord& record, const std::string& event);
@@ -358,6 +394,9 @@ class StoreRegionMeta : public TransformKvAble {
                                   const std::string& trace);
   void UpdateEpochVersionAndRange(int64_t region_id, int64_t version, const pb::common::Range& range,
                                   const std::string& trace);
+  bool UpdateEpochVersionRangeAndTxnGcSafePoint(store::RegionPtr region, int64_t version,
+                                                const pb::common::Range& range, int64_t min_txn_gc_safe_point_ts,
+                                                const std::string& trace);
   void UpdateEpochConfVersion(store::RegionPtr region, int64_t version);
   void UpdateEpochConfVersion(int64_t region_id, int64_t version);
   void UpdateSnapshotEpochVersion(store::RegionPtr region, int64_t version, const std::string& trace);
@@ -377,6 +416,7 @@ class StoreRegionMeta : public TransformKvAble {
  private:
   std::shared_ptr<pb::common::KeyValue> TransformToKv(std::any obj) override;
   void TransformFromKv(const std::vector<pb::common::KeyValue>& kvs) override;
+  bool LoadRegionsFromKv(const std::vector<pb::common::KeyValue>& kvs);
 
   // Read meta data from persistence storage.
   std::shared_ptr<MetaReader> meta_reader_;
@@ -411,6 +451,7 @@ class StoreRaftMeta : public TransformKvAble {
  private:
   std::shared_ptr<pb::common::KeyValue> TransformToKv(std::any obj) override;
   void TransformFromKv(const std::vector<pb::common::KeyValue>& kvs) override;
+  bool LoadRegionsFromKv(const std::vector<pb::common::KeyValue>& kvs);
 
   // Read meta data from persistence storage.
   std::shared_ptr<MetaReader> meta_reader_;

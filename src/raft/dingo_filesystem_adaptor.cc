@@ -39,6 +39,11 @@ bool inline IsSnapshotMetaFile(const std::string& path) {
   return sp.ends_with(kSnapshotMetaFile);
 }
 
+bool inline IsSnapshotTxnGcSafePointFile(const std::string& path) {
+  butil::StringPiece sp(path);
+  return sp.ends_with(kSnapshotTxnGcSafePointFile);
+}
+
 bool inline IsSnapshotDataFile(const std::string& path) {
   butil::StringPiece sp(path);
   return sp.ends_with(kSnapshotDataFile);
@@ -268,6 +273,15 @@ DingoMetaReaderAdaptor::DingoMetaReaderAdaptor(int64_t region_id, const std::str
   this->meta_data_ = meta.SerializeAsString();
 }
 
+DingoMetaReaderAdaptor::DingoMetaReaderAdaptor(int64_t region_id, const std::string& path, std::string raw_meta_data)
+    : region_id_(region_id),
+      path_(path),
+      applied_term_(0),
+      applied_index_(0),
+      meta_data_(std::move(raw_meta_data)) {
+  region_ptr_ = Server::GetInstance().GetRegion(region_id_);
+}
+
 DingoMetaReaderAdaptor::~DingoMetaReaderAdaptor() { close(); }
 
 bool DingoMetaReaderAdaptor::RegionShutdown() {
@@ -294,7 +308,10 @@ ssize_t DingoMetaReaderAdaptor::read(butil::IOPortal* portal, off_t offset, size
 
   TimeCost time_cost;
 
-  if (offset > meta_data_.size() - 1) {
+  if (static_cast<size_t>(offset) == meta_data_.size()) {
+    return 0;
+  }
+  if (static_cast<size_t>(offset) > meta_data_.size()) {
     DINGO_LOG(ERROR) << "region_id: " << region_id_
                      << " retry last_offset, offset biger fail, time_cost: " << time_cost.GetTime()
                      << ", off: " << offset << ", size: " << size;
@@ -555,7 +572,7 @@ DingoFileSystemAdaptor::~DingoFileSystemAdaptor() {
 
 braft::FileAdaptor* DingoFileSystemAdaptor::open(const std::string& path, int oflag,
                                                  const ::google::protobuf::Message* file_meta, butil::File::Error* e) {
-  if (!IsSnapshotDataFile(path) && !IsSnapshotMetaFile(path)) {
+  if (!IsSnapshotDataFile(path) && !IsSnapshotMetaFile(path) && !IsSnapshotTxnGcSafePointFile(path)) {
     PosixFileAdaptor* adaptor = new PosixFileAdaptor(path);
     int ret = adaptor->Open(oflag);
     if (ret != 0) {
@@ -571,7 +588,7 @@ braft::FileAdaptor* DingoFileSystemAdaptor::open(const std::string& path, int of
 
   bool for_write = (O_WRONLY & oflag);
   if (for_write) {
-    if (IsSnapshotMetaFile(path)) {
+    if (IsSnapshotMetaFile(path) || IsSnapshotTxnGcSafePointFile(path)) {
       PosixFileAdaptor* adaptor = new PosixFileAdaptor(path);
       int ret = adaptor->Open(oflag);
       if (ret != 0) {
@@ -658,6 +675,19 @@ braft::FileAdaptor* DingoFileSystemAdaptor::OpenReaderAdaptor(const std::string&
   BAIDU_SCOPED_LOCK(open_reader_adaptor_mutex_);
   auto snapshot_context = GetSnapshot(snapshot_path);
   if (snapshot_context == nullptr) {
+    if ((IsSnapshotMetaFile(path) || IsSnapshotTxnGcSafePointFile(path)) &&
+        butil::PathExists(butil::FilePath(path))) {
+      PosixFileAdaptor* adaptor = new PosixFileAdaptor(path);
+      int ret = adaptor->Open(oflag);
+      if (ret != 0) {
+        if (e != nullptr) {
+          *e = butil::File::OSErrorToFileError(errno);
+        }
+        delete adaptor;
+        return nullptr;
+      }
+      return adaptor;
+    }
     DINGO_LOG(ERROR) << "snapshot no found, path: " << snapshot_path << ", region_id: " << region_id_;
     if (e != nullptr) {
       *e = butil::File::FILE_ERROR_NOT_FOUND;
@@ -669,6 +699,13 @@ braft::FileAdaptor* DingoFileSystemAdaptor::OpenReaderAdaptor(const std::string&
     auto* reader =
         new DingoMetaReaderAdaptor(region_id_, path, snapshot_context->applied_term, snapshot_context->applied_index,
                                    snapshot_context->region_epoch, snapshot_context->range);
+    reader->Open();
+    return reader;
+  }
+
+  if (IsSnapshotTxnGcSafePointFile(path)) {
+    const int64_t snap_gc_sp = std::max<int64_t>(0, snapshot_context->txn_gc_safe_point_ts);
+    auto* reader = new DingoMetaReaderAdaptor(region_id_, path, std::to_string(snap_gc_sp));
     reader->Open();
     return reader;
   }

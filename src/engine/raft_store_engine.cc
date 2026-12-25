@@ -427,6 +427,21 @@ butil::Status RaftStoreEngine::Write(std::shared_ptr<Context> ctx, std::shared_p
   CHECK(ctx->Done() == nullptr) << fmt::format("[raft.engine][region({})] sync mode cannot pass Done here.",
                                                ctx->RegionId());
 
+  const int64_t lock_create_start_ts = (ctx != nullptr) ? ctx->TxnLockCreateStartTs() : 0;
+  store::RegionPtr fence_region = nullptr;
+  if (lock_create_start_ts > 0) {
+    fence_region = Server::GetInstance().GetRegion(ctx->RegionId());
+    if (fence_region != nullptr) {
+      auto fence_st = fence_region->BeginTxnLockCreateWrite(lock_create_start_ts);
+      if (!fence_st.ok()) {
+        return fence_st;
+      }
+    }
+  }
+  DEFER(if (fence_region != nullptr && lock_create_start_ts > 0) {
+    fence_region->EndTxnLockCreateWrite(lock_create_start_ts);
+  });
+
   auto sync_mode_cond = ctx->CreateSyncModeCond();
 
   auto status = node->Commit(ctx, GenRaftCmdRequest(ctx, write_data));
@@ -459,8 +474,33 @@ butil::Status RaftStoreEngine::AsyncWrite(std::shared_ptr<Context> ctx, std::sha
     return butil::Status(pb::error::ERAFT_NOT_FOUND, "Not found raft node");
   }
 
-  ctx->SetWriteCb(cb);
-  return node->Commit(ctx, GenRaftCmdRequest(ctx, write_data));
+  const int64_t lock_create_start_ts = (ctx != nullptr) ? ctx->TxnLockCreateStartTs() : 0;
+  store::RegionPtr fence_region = nullptr;
+  if (lock_create_start_ts > 0) {
+    fence_region = Server::GetInstance().GetRegion(ctx->RegionId());
+    if (fence_region != nullptr) {
+      auto fence_st = fence_region->BeginTxnLockCreateWrite(lock_create_start_ts);
+      if (!fence_st.ok()) {
+        return fence_st;
+      }
+    }
+  }
+
+  if (fence_region != nullptr && lock_create_start_ts > 0) {
+    ctx->SetWriteCb([cb, fence_region, lock_create_start_ts](std::shared_ptr<Context> c, butil::Status s) {
+      fence_region->EndTxnLockCreateWrite(lock_create_start_ts);
+      if (cb) {
+        cb(std::move(c), std::move(s));
+      }
+    });
+  } else {
+    ctx->SetWriteCb(cb);
+  }
+  auto commit_st = node->Commit(ctx, GenRaftCmdRequest(ctx, write_data));
+  if (!commit_st.ok() && fence_region != nullptr && lock_create_start_ts > 0) {
+    fence_region->EndTxnLockCreateWrite(lock_create_start_ts);
+  }
+  return commit_st;
 }
 
 butil::Status RaftStoreEngine::Reader::KvGet(std::shared_ptr<Context> ctx, const std::string& key, std::string& value) {
@@ -667,10 +707,10 @@ butil::Status RaftStoreEngine::TxnWriter::TxnPrewrite(
     const std::string& primary_lock, int64_t start_ts, int64_t lock_ttl, int64_t txn_size, bool try_one_pc,
     int64_t min_commit_ts, int64_t max_commit_ts, const std::vector<int64_t>& pessimistic_checks,
     const std::map<int64_t, int64_t>& for_update_ts_checks, const std::map<int64_t, std::string>& lock_extra_datas,
-    const std::vector<std::string>& secondaries) {
+    const std::vector<std::string>& secondaries, bool use_async_commit) {
   return TxnEngineHelper::Prewrite(txn_writer_raw_engine_, raft_engine_, ctx, region, mutations, primary_lock, start_ts,
                                    lock_ttl, txn_size, try_one_pc, min_commit_ts, max_commit_ts, pessimistic_checks,
-                                   for_update_ts_checks, lock_extra_datas, secondaries);
+                                   for_update_ts_checks, lock_extra_datas, secondaries, use_async_commit);
 }
 
 butil::Status RaftStoreEngine::TxnWriter::TxnCommit(std::shared_ptr<Context> ctx, store::RegionPtr region,

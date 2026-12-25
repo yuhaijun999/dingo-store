@@ -303,11 +303,45 @@ int32_t StoreStateMachine::CatchUpApplyLog(const std::vector<pb::raft::LogEntry>
 std::shared_ptr<SnapshotContext> StoreStateMachine::MakeSnapshotContext() {
   BAIDU_SCOPED_LOCK(apply_mutex_);
 
+  if (region_ != nullptr && region_->HasTxnGcSafePointRecoveryFailed()) {
+    DINGO_LOG(ERROR) << fmt::format(
+        "[raft.sm][region({})] refuse MakeSnapshotContext because txn GC safe point recovery failed", region_->Id());
+    return nullptr;
+  }
+
   auto snapshot_ctx = std::make_shared<SnapshotContext>(raw_engine_);
+  if (snapshot_ctx->snapshot == nullptr) {
+    DINGO_LOG(ERROR) << fmt::format("[raft.sm][region({})] MakeSnapshotContext GetSnapshot failed",
+                                    region_ != nullptr ? region_->Id() : 0);
+    return nullptr;
+  }
   snapshot_ctx->applied_term = applied_term_;
   snapshot_ctx->applied_index = applied_index_;
   snapshot_ctx->region_epoch = region_->Epoch();
   snapshot_ctx->range = region_->Range(false);
+
+  int64_t gc_sp = region_->TxnGcSafePointTs();
+  if (raw_engine_ != nullptr && raw_engine_->Reader() != nullptr) {
+    std::string raw_sp;
+    const std::string sp_meta_key = store::Region::GenTxnGcSafePointMetaKey(region_->Id());
+    auto get_st = raw_engine_->Reader()->KvGet(Constant::kStoreMetaCF, snapshot_ctx->snapshot, sp_meta_key, raw_sp);
+    if (get_st.ok()) {
+      int64_t persisted_sp = 0;
+      if (!store::Region::ParseTxnGcSafePointValue(raw_sp, persisted_sp)) {
+        region_->MarkTxnGcSafePointRecoveryFailed(true);
+        DINGO_LOG(ERROR) << fmt::format(
+            "[raft.sm][region({})] corrupted persisted txn GC safe point in MakeSnapshotContext: {}", region_->Id(),
+            Helper::StringToHex(raw_sp));
+        return nullptr;
+      }
+      gc_sp = std::max(gc_sp, persisted_sp);
+    } else if (get_st.error_code() != pb::error::Errno::EKEY_NOT_FOUND) {
+      DINGO_LOG(ERROR) << fmt::format("[raft.sm][region({})] read txn GC safe point in MakeSnapshotContext failed: {}",
+                                      region_->Id(), get_st.error_str());
+      return nullptr;
+    }
+  }
+  snapshot_ctx->txn_gc_safe_point_ts = std::max<int64_t>(0, gc_sp);
 
   return snapshot_ctx;
 }

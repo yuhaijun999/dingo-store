@@ -55,6 +55,7 @@ class SstFileWriter {
 
 const std::string kSnapshotDataFile = Constant::kRaftSnapshotRegionDateFileNameSuffix;
 const std::string kSnapshotMetaFile = Constant::kRaftSnapshotRegionMetaFileName;
+const std::string kSnapshotTxnGcSafePointFile = Constant::kRaftSnapshotTxnGcSafePointFileName;
 
 class DingoFileSystemAdaptor;
 struct SnapshotContext;
@@ -87,6 +88,7 @@ struct SnapshotContext {
   std::map<std::string, std::shared_ptr<IteratorContext>> data_iterators;
   int64_t applied_term = 0;
   int64_t applied_index = 0;
+  int64_t txn_gc_safe_point_ts = 0;
   pb::common::RegionEpoch region_epoch;
   pb::common::Range range;
   std::shared_ptr<RawEngine> raw_engine;
@@ -177,6 +179,7 @@ class DingoMetaReaderAdaptor : public braft::FileAdaptor {
  protected:
   DingoMetaReaderAdaptor(int64_t region_id, const std::string& path, int64_t applied_term, int64_t applied_index,
                          pb::common::RegionEpoch& region_epoch, pb::common::Range& range);
+  DingoMetaReaderAdaptor(int64_t region_id, const std::string& path, std::string raw_meta_data);
 
  private:
   static int64_t SerializeToIobuf(butil::IOPortal* portal, const rocksdb::Slice& key) {

@@ -14,10 +14,15 @@
 
 #include "server/service_helper.h"
 
+#include <algorithm>
 #include <cassert>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
+#include <memory>
+#include <mutex>
 #include <regex>
+#include <set>
 #include <string>
 #include <string_view>
 
@@ -28,7 +33,9 @@
 #include "fmt/core.h"
 #include "gflags/gflags.h"
 #include "google/protobuf/util/json_util.h"
+#include "mvcc/codec.h"
 #include "proto/error.pb.h"
+#include "proto/store.pb.h"
 #include "server/server.h"
 #include "vector/codec.h"
 
@@ -418,6 +425,12 @@ butil::Status ServiceHelper::ValidSstMetas(const dingodb::pb::common::StorageBac
 //   return latch_ctx;
 // }
 
+namespace {
+std::mutex g_latch_test_hook_mutex;
+std::function<void()> g_before_first_latch_acquire_hook;
+std::function<void(const std::vector<std::string>&)> g_on_latch_blocked_hook;
+}  // namespace
+
 void ServiceHelper::LatchesAcquire(LatchContext& latch_ctx, bool is_txn) {
   auto start_time_us = butil::gettimeofday_us();
 
@@ -426,6 +439,14 @@ void ServiceHelper::LatchesAcquire(LatchContext& latch_ctx, bool is_txn) {
   while (!latch_got) {
     latch_got = region->LatchesAcquire(latch_ctx.GetLock(), latch_ctx.Cid());
     if (!latch_got) {
+      std::function<void(const std::vector<std::string>&)> blocked_hook;
+      {
+        std::lock_guard<std::mutex> lg(g_latch_test_hook_mutex);
+        blocked_hook = g_on_latch_blocked_hook;
+      }
+      if (BAIDU_UNLIKELY(static_cast<bool>(blocked_hook))) {
+        blocked_hook(latch_ctx.Keys());
+      }
       latch_ctx.SyncCond().IncreaseWait();
     }
   }
@@ -440,6 +461,234 @@ void ServiceHelper::LatchesAcquire(LatchContext& latch_ctx, bool is_txn) {
 void ServiceHelper::LatchesRelease(LatchContext& latch_ctx) {
   store::RegionPtr region = latch_ctx.GetRegion();
   region->LatchesRelease(latch_ctx.GetLock(), latch_ctx.Cid());
+}
+
+std::vector<std::string> ServiceHelper::BuildTxnMutationLatchKeys(
+    store::RegionPtr region, const google::protobuf::RepeatedPtrField<pb::store::Mutation>& mutations,
+    const std::string& primary_lock, std::vector<std::string>* mutation_keys_out) {
+  if (mutation_keys_out != nullptr) {
+    mutation_keys_out->clear();
+    mutation_keys_out->reserve(mutations.size());
+  }
+  std::vector<std::string> keys_for_lock;
+  keys_for_lock.reserve(mutations.size() + 1);
+  for (const auto& mutation : mutations) {
+    if (mutation_keys_out != nullptr) {
+      mutation_keys_out->push_back(mutation.key());
+    }
+    keys_for_lock.push_back(mutation.key());
+  }
+  if (region != nullptr && !primary_lock.empty()) {
+    const auto region_range = region->Range(false);
+    if (primary_lock >= region_range.start_key() && primary_lock < region_range.end_key()) {
+      keys_for_lock.push_back(primary_lock);
+    }
+  }
+  std::sort(keys_for_lock.begin(), keys_for_lock.end());
+  keys_for_lock.erase(std::unique(keys_for_lock.begin(), keys_for_lock.end()), keys_for_lock.end());
+  return keys_for_lock;
+}
+
+namespace {
+
+butil::Status InspectLockForLatchExpansion(RawEngine::ReaderPtr& reader, SnapshotPtr snapshot,
+                                           const pb::common::Range& region_range, const std::string& key,
+                                           std::string& in_region_primary_out,
+                                           std::vector<std::string>* in_region_secondaries_out) {
+  in_region_primary_out.clear();
+  if (in_region_secondaries_out != nullptr) {
+    in_region_secondaries_out->clear();
+  }
+  const std::string encoded_lock_key = mvcc::Codec::EncodeKey(key, Constant::kLockVer);
+  std::string lock_val;
+  auto st = reader->KvGet(Constant::kTxnLockCF, snapshot, encoded_lock_key, lock_val);
+  if (st.error_code() == pb::error::Errno::EKEY_NOT_FOUND) {
+    return butil::Status::OK();
+  }
+  if (!st.ok()) {
+    DINGO_LOG(ERROR) << fmt::format("[latch] KvGet lock_cf failed for key: {}, err: {}", Helper::StringToHex(key),
+                                    st.error_str());
+    return st;
+  }
+  if (lock_val.empty()) {
+    DINGO_LOG(ERROR) << fmt::format("[latch] empty lock_cf value for key: {}", Helper::StringToHex(key));
+    return butil::Status(pb::error::Errno::EINTERNAL, "empty lock value");
+  }
+
+  pb::store::LockInfo lock_info;
+  if (!lock_info.ParseFromString(lock_val)) {
+    DINGO_LOG(ERROR) << fmt::format("[latch] parse LockInfo failed for key: {}, raw_val: {}", Helper::StringToHex(key),
+                                    Helper::StringToHex(lock_val));
+    return butil::Status(pb::error::Errno::EINTERNAL, "parse lock info failed");
+  }
+  if (lock_info.key().empty() || lock_info.key() != key ||
+      mvcc::Codec::EncodeKey(lock_info.key(), Constant::kLockVer) != encoded_lock_key) {
+    DINGO_LOG(ERROR) << fmt::format("[latch] lock physical key {} mismatches LockInfo.key {}",
+                                    Helper::StringToHex(key), Helper::StringToHex(lock_info.key()));
+    return butil::Status(pb::error::Errno::EINTERNAL, "lock physical key mismatches LockInfo.key");
+  }
+  if (lock_info.primary_lock().empty() || lock_info.lock_ts() <= 0 ||
+      (lock_info.lock_type() != pb::store::Op::Put && lock_info.lock_type() != pb::store::Op::Delete &&
+       lock_info.lock_type() != pb::store::Op::PutIfAbsent && lock_info.lock_type() != pb::store::Op::Lock) ||
+      (lock_info.lock_type() != pb::store::Op::Put && !lock_info.short_value().empty())) {
+    DINGO_LOG(ERROR) << fmt::format(
+        "[latch] invalid LockInfo payload for key: {}, primary_len: {}, lock_ts: {}, lock_type: {}",
+        Helper::StringToHex(key), lock_info.primary_lock().size(), lock_info.lock_ts(),
+        static_cast<int>(lock_info.lock_type()));
+    return butil::Status(pb::error::Errno::EINTERNAL, "invalid lock info payload");
+  }
+
+  if (lock_info.primary_lock() >= region_range.start_key() && lock_info.primary_lock() < region_range.end_key()) {
+    in_region_primary_out = lock_info.primary_lock();
+  }
+  if (in_region_secondaries_out != nullptr && lock_info.primary_lock() == key && lock_info.secondaries_size() > 0) {
+    in_region_secondaries_out->reserve(lock_info.secondaries_size());
+    for (const auto& sec_key : lock_info.secondaries()) {
+      if (!sec_key.empty() && sec_key >= region_range.start_key() && sec_key < region_range.end_key()) {
+        in_region_secondaries_out->push_back(sec_key);
+      }
+    }
+  }
+  return butil::Status::OK();
+}
+
+butil::Status ExpandInRegionRelatedLatchKeys(RawEngine::ReaderPtr& reader, SnapshotPtr snapshot,
+                                             const pb::common::Range& region_range,
+                                             const std::vector<std::string>& explicit_keys,
+                                             std::set<std::string>& latch_key_set, bool& added_any_out) {
+  added_any_out = false;
+  std::set<std::string> inspected_keys;
+  std::set<std::string> pending_primaries;
+
+  for (const auto& key : explicit_keys) {
+    if (!inspected_keys.insert(key).second) {
+      continue;
+    }
+    std::string primary_key;
+    std::vector<std::string> primary_secondaries;
+    auto st = InspectLockForLatchExpansion(reader, snapshot, region_range, key, primary_key, &primary_secondaries);
+    if (!st.ok()) {
+      return st;
+    }
+    if (!primary_key.empty()) {
+      if (latch_key_set.insert(primary_key).second) {
+        added_any_out = true;
+      }
+      if (primary_key != key) {
+        pending_primaries.insert(primary_key);
+      }
+    }
+    for (const auto& sec_key : primary_secondaries) {
+      if (latch_key_set.insert(sec_key).second) {
+        added_any_out = true;
+      }
+    }
+  }
+
+  for (const auto& pk : pending_primaries) {
+    if (!inspected_keys.insert(pk).second) {
+      continue;
+    }
+    std::string pk_primary;
+    std::vector<std::string> pk_secondaries;
+    auto st = InspectLockForLatchExpansion(reader, snapshot, region_range, pk, pk_primary, &pk_secondaries);
+    if (!st.ok()) {
+      return st;
+    }
+    for (const auto& sec_key : pk_secondaries) {
+      if (latch_key_set.insert(sec_key).second) {
+        added_any_out = true;
+      }
+    }
+  }
+  return butil::Status::OK();
+}
+}  // namespace
+
+void ServiceHelper::SetLatchBeforeFirstAcquireHookForTest(std::function<void()> hook) {
+  std::lock_guard<std::mutex> lg(g_latch_test_hook_mutex);
+  g_before_first_latch_acquire_hook = std::move(hook);
+}
+
+void ServiceHelper::SetLatchOnBlockedHookForTest(std::function<void(const std::vector<std::string>&)> hook) {
+  std::lock_guard<std::mutex> lg(g_latch_test_hook_mutex);
+  g_on_latch_blocked_hook = std::move(hook);
+}
+
+butil::Status ServiceHelper::AcquireLatchesWithInRegionPrimaries(RawEnginePtr raw_engine, store::RegionPtr region,
+                                                                 const std::vector<std::string>& explicit_keys,
+                                                                 std::unique_ptr<LatchContext>& latch_ctx_out) {
+  latch_ctx_out.reset();
+  if (region == nullptr) {
+    return butil::Status(pb::error::Errno::EREGION_NOT_FOUND, "region is null");
+  }
+  if (explicit_keys.empty()) {
+    auto empty_ctx = std::make_unique<LatchContext>(region, explicit_keys);
+    LatchesAcquire(*empty_ctx, true);
+    latch_ctx_out = std::move(empty_ctx);
+    return butil::Status::OK();
+  }
+  if (raw_engine == nullptr) {
+    return butil::Status(pb::error::Errno::EINTERNAL, "raw_engine is null");
+  }
+
+  std::set<std::string> latch_key_set(explicit_keys.begin(), explicit_keys.end());
+  const auto region_range = region->Range(false);
+  auto reader = raw_engine->Reader();
+  if (reader == nullptr) {
+    return butil::Status(pb::error::Errno::EINTERNAL, "raw_engine reader is null");
+  }
+
+  {
+    auto pre_snap = raw_engine->GetSnapshot();
+    if (pre_snap == nullptr) {
+      DINGO_LOG(ERROR) << "[latch] get pre-latch snapshot failed";
+      return butil::Status(pb::error::Errno::EINTERNAL, "get pre-latch snapshot failed");
+    }
+    bool pre_expanded = false;
+    auto st = ExpandInRegionRelatedLatchKeys(reader, pre_snap, region_range, explicit_keys, latch_key_set,
+                                             pre_expanded);
+    if (!st.ok()) {
+      return st;
+    }
+  }
+
+  std::function<void()> test_hook;
+  {
+    std::lock_guard<std::mutex> lg(g_latch_test_hook_mutex);
+    test_hook = g_before_first_latch_acquire_hook;
+  }
+  if (BAIDU_UNLIKELY(static_cast<bool>(test_hook))) {
+    test_hook();
+  }
+
+  while (true) {
+    std::vector<std::string> sorted_keys(latch_key_set.begin(), latch_key_set.end());
+    auto latch_ctx = std::make_unique<LatchContext>(region, sorted_keys);
+    LatchesAcquire(*latch_ctx, true);
+
+    auto post_snap = raw_engine->GetSnapshot();
+    if (post_snap == nullptr) {
+      DINGO_LOG(ERROR) << "[latch] get post-latch snapshot failed";
+      LatchesRelease(*latch_ctx);
+      return butil::Status(pb::error::Errno::EINTERNAL, "get post-latch snapshot failed");
+    }
+    bool need_expand = false;
+    auto st = ExpandInRegionRelatedLatchKeys(reader, post_snap, region_range, explicit_keys, latch_key_set,
+                                             need_expand);
+    if (!st.ok()) {
+      LatchesRelease(*latch_ctx);
+      return st;
+    }
+
+    if (!need_expand) {
+      latch_ctx_out = std::move(latch_ctx);
+      return butil::Status::OK();
+    }
+
+    // Release the entire latch set before acquiring the expanded sorted key set to avoid nested latch deadlocks.
+    LatchesRelease(*latch_ctx);
+  }
 }
 
 void ServiceHelper::DumpRequest(const std::string& name, const google::protobuf::Message* request) {

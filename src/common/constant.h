@@ -73,6 +73,8 @@ class Constant {
 
   // Define store meta prefix.
   inline static const std::string kStoreRegionMetaPrefix = "META_REGION";
+  // Define persisted per-region physical txn GC safe point floor prefix.
+  inline static const std::string kStoreRegionTxnGcSafePointPrefix = "META_TXN_GC_SP";
   // Define region change record.
   inline static const std::string kStoreRegionChangeRecordPrefix = "META_CHANGE";
   // Define store raft prefix.
@@ -219,6 +221,7 @@ class Constant {
 
   // raft snapshot
   inline static const std::string kRaftSnapshotRegionMetaFileName = "region_meta";
+  inline static const std::string kRaftSnapshotTxnGcSafePointFileName = "txn_gc_safe_point";
   inline static const std::string kRaftSnapshotRegionDateFileNameSuffix = ".dingo_sst";
 
   static constexpr uint32_t kCollectApproximateSizeBatchSize = 1024;

@@ -72,9 +72,33 @@ void TxnHandler::HandleMultiCfPutAndDeleteRequest(std::shared_ptr<Context> ctx, 
   std::map<std::string, std::vector<pb::common::KeyValue>> kv_puts_with_cf;
   std::map<std::string, std::vector<std::string>> kv_deletes_with_cf;
   bool ignore_check_log_id = false;
+  int64_t applied_region_gc_sp = 0;
+  const std::string expected_gc_sp_meta_key =
+      (region != nullptr) ? store::Region::GenTxnGcSafePointMetaKey(region->Id()) : std::string();
   for (const auto &puts : request.puts_with_cf()) {
     std::vector<pb::common::KeyValue> kv_puts;
     for (const auto &kv : puts.kvs()) {
+      if (puts.cf_name() == Constant::kStoreMetaCF && !expected_gc_sp_meta_key.empty() &&
+          kv.key() == expected_gc_sp_meta_key) {
+        int64_t incoming_sp = 0;
+        if (store::Region::ParseTxnGcSafePointValue(kv.value(), incoming_sp) && incoming_sp > 0) {
+          int64_t persisted_sp = 0;
+          if (engine != nullptr && engine->Reader() != nullptr) {
+            std::string cur_raw;
+            auto get_st = engine->Reader()->KvGet(Constant::kStoreMetaCF, expected_gc_sp_meta_key, cur_raw);
+            if (get_st.ok()) {
+              store::Region::ParseTxnGcSafePointValue(cur_raw, persisted_sp);
+            }
+          }
+          applied_region_gc_sp = std::max({applied_region_gc_sp, incoming_sp, persisted_sp,
+                                           region != nullptr ? region->TxnGcSafePointTs() : int64_t{0}});
+          pb::common::KeyValue monotonic_kv;
+          monotonic_kv.set_key(expected_gc_sp_meta_key);
+          monotonic_kv.set_value(std::to_string(applied_region_gc_sp));
+          kv_puts.push_back(std::move(monotonic_kv));
+          continue;
+        }
+      }
       kv_puts.push_back(kv);
     }
 
@@ -99,6 +123,9 @@ void TxnHandler::HandleMultiCfPutAndDeleteRequest(std::shared_ptr<Context> ctx, 
       DINGO_LOG(FATAL) << fmt::format(
           "[txn][region({})] HandleMultiCfPutAndDelete fail, term: {} apply_log_id: {}, error: {} request: {}.",
           region->Id(), term_id, log_id, status.error_str(), request.ShortDebugString());
+    }
+    if (applied_region_gc_sp > 0 && region != nullptr) {
+      region->UpdateTxnGcSafePointTs(applied_region_gc_sp);
     }
   }
 

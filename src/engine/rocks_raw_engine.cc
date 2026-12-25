@@ -1010,6 +1010,9 @@ std::vector<rocks::ColumnFamilyPtr> RocksRawEngine::GetColumnFamilies(const std:
 }
 
 dingodb::SnapshotPtr RocksRawEngine::GetSnapshot() {
+  if (db_ == nullptr) {
+    return nullptr;
+  }
   return std::make_shared<rocks::Snapshot>(db_->GetSnapshot(), db_);
 }
 
@@ -1192,6 +1195,8 @@ void RocksRawEngine::Close() {
 
     db_->Close();
     db_ = nullptr;
+    reader_ = nullptr;
+    writer_ = nullptr;
   }
 
   DINGO_LOG(INFO) << fmt::format("[rocksdb] close db.");

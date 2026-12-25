@@ -28,6 +28,24 @@ std::shared_ptr<pb::common::KeyValue> MetaReader::Get(const std::string& key) { 
 
 butil::Status MetaReader::Get(const std::string& key, pb::common::KeyValue& kv) { return Get(nullptr, key, kv); }
 
+butil::Status MetaReader::GetRaw(const std::string& key, std::string& value) { return GetRaw(nullptr, key, value); }
+
+butil::Status MetaReader::GetRaw(std::shared_ptr<Snapshot> snapshot, const std::string& key, std::string& value) {
+  value.clear();
+  if (engine_ == nullptr || engine_->Reader() == nullptr) {
+    return butil::Status(pb::error::EINTERNAL, "meta reader engine/reader is nullptr");
+  }
+  auto reader = engine_->Reader();
+  butil::Status status =
+      snapshot ? reader->KvGet(Constant::kStoreMetaCF, snapshot, key, value)
+               : reader->KvGet(Constant::kStoreMetaCF, key, value);
+  if (!status.ok() && status.error_code() != pb::error::EKEY_NOT_FOUND) {
+    DINGO_LOG(ERROR) << fmt::format("Meta get raw key {} failed, errcode: {} {}", key, status.error_code(),
+                                    status.error_str());
+  }
+  return status;
+}
+
 bool MetaReader::Scan(const std::string& prefix, std::vector<pb::common::KeyValue>& kvs) {
   return Scan(nullptr, prefix, kvs);
 }

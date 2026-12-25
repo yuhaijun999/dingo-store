@@ -18,9 +18,11 @@
 #include <any>
 #include <atomic>
 #include <cassert>
+#include <charconv>
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <utility>
 
 #include "bthread/mutex.h"
@@ -45,11 +47,15 @@ namespace store {
 Region::Region(int64_t region_id) {
   inner_region_.set_id(region_id);
   bthread_mutex_init(&mutex_, nullptr);
+  bthread_mutex_init(&gc_fence_mutex_, nullptr);
+  bthread_cond_init(&gc_fence_cond_, nullptr);
   DINGO_LOG(DEBUG) << fmt::format("[new.Region][id({})]", region_id);
 };
 
 Region::~Region() {
   DINGO_LOG(DEBUG) << fmt::format("[delete.Region][id({})]", Id());
+  bthread_cond_destroy(&gc_fence_cond_);
+  bthread_mutex_destroy(&gc_fence_mutex_);
   bthread_mutex_destroy(&mutex_);
 }
 
@@ -100,6 +106,10 @@ RegionPtr Region::New(const pb::common::RegionDefinition& definition) {
 }
 
 bool Region::Recover() {
+  if (!RecoverTxnGcSafePointTs()) {
+    DINGO_LOG(ERROR) << fmt::format("[region.meta][region({})] failed to recover persisted txn GC safe point", Id());
+    return false;
+  }
   if (Type() == pb::common::INDEX_REGION) {
 #if WITH_VECTOR_INDEX_USE_DOCUMENT_SPEEDUP
     if (inner_region_.definition().index_parameter().vector_index_parameter().enable_scalar_speed_up_with_document()) {
@@ -151,9 +161,257 @@ std::string Region::Serialize() {
 }
 
 void Region::DeSerialize(const std::string& data) {
+  {
+    BAIDU_SCOPED_LOCK(mutex_);
+    inner_region_.ParsePartialFromArray(data.data(), data.size());
+    state_.store(inner_region_.state());
+  }
+  if (!RecoverTxnGcSafePointTs()) {
+    SetState(pb::common::StoreRegionState::STANDBY);
+  }
+}
+
+int64_t Region::TenantId() {
   BAIDU_SCOPED_LOCK(mutex_);
-  inner_region_.ParsePartialFromArray(data.data(), data.size());
-  state_.store(inner_region_.state());
+  return inner_region_.definition().tenant_id();
+}
+
+std::string Region::GenTxnGcSafePointMetaKey(int64_t region_id) {
+  return fmt::format("{}_{}", Constant::kStoreRegionTxnGcSafePointPrefix, region_id);
+}
+
+bool Region::ParseTxnGcSafePointValue(std::string_view raw, int64_t& ts_out) {
+  ts_out = 0;
+  while (!raw.empty() && (raw.back() == '\n' || raw.back() == '\r')) {
+    raw.remove_suffix(1);
+  }
+  if (raw.empty()) {
+    return false;
+  }
+  for (char ch : raw) {
+    if (ch < '0' || ch > '9') {
+      return false;
+    }
+  }
+  int64_t parsed = 0;
+  auto [ptr, ec] = std::from_chars(raw.data(), raw.data() + raw.size(), parsed);
+  if (ec != std::errc() || ptr != raw.data() + raw.size() || parsed < 0) {
+    return false;
+  }
+  ts_out = parsed;
+  return true;
+}
+
+butil::Status Region::PersistTxnGcSafePointTs(std::shared_ptr<RawEngine> raw_engine, int64_t safe_point_ts) {
+  if (safe_point_ts < 0) {
+    return butil::Status(pb::error::Errno::EILLEGAL_PARAMTETERS, "negative txn GC safe_point_ts");
+  }
+  if (Id() <= 0) {
+    return butil::Status::OK();
+  }
+  if (raw_engine == nullptr) {
+    raw_engine = Server::GetInstance().TryGetRawEngine(GetRawEngineType());
+  }
+  const std::string meta_key = GenTxnGcSafePointMetaKey(Id());
+  int64_t persisted_sp = 0;
+  bool has_persisted_record = false;
+  auto meta_reader = Server::GetInstance().TryGetMetaReader();
+  auto meta_writer = Server::GetInstance().TryGetMetaWriter();
+  if (raw_engine != nullptr && raw_engine->Reader() != nullptr) {
+    std::string raw_val;
+    auto get_st = raw_engine->Reader()->KvGet(Constant::kStoreMetaCF, meta_key, raw_val);
+    if (get_st.ok()) {
+      int64_t parsed = 0;
+      if (!ParseTxnGcSafePointValue(raw_val, parsed)) {
+        MarkTxnGcSafePointRecoveryFailed(true);
+        std::string msg = fmt::format("corrupted persisted txn GC safe point for region {}", Id());
+        DINGO_LOG(ERROR) << "[region.meta] " << msg << ", raw: " << Helper::StringToHex(raw_val);
+        return butil::Status(pb::error::Errno::EINTERNAL, msg);
+      }
+      persisted_sp = parsed;
+      has_persisted_record = true;
+    } else if (get_st.error_code() != pb::error::Errno::EKEY_NOT_FOUND) {
+      return get_st;
+    }
+  } else if (meta_reader != nullptr) {
+    std::string raw_val;
+    auto get_st = meta_reader->GetRaw(meta_key, raw_val);
+    if (get_st.ok()) {
+      int64_t parsed = 0;
+      if (!ParseTxnGcSafePointValue(raw_val, parsed)) {
+        MarkTxnGcSafePointRecoveryFailed(true);
+        return butil::Status(pb::error::Errno::EINTERNAL, "corrupted persisted txn GC safe point");
+      }
+      persisted_sp = parsed;
+      has_persisted_record = true;
+    } else if (get_st.error_code() != pb::error::Errno::EKEY_NOT_FOUND) {
+      return get_st;
+    }
+  }
+
+  const int64_t target_sp = std::max({safe_point_ts, TxnGcSafePointTs(), persisted_sp});
+  if (target_sp > persisted_sp || (target_sp > 0 && !has_persisted_record)) {
+    pb::common::KeyValue kv;
+    kv.set_key(meta_key);
+    kv.set_value(std::to_string(target_sp));
+    if (raw_engine != nullptr && raw_engine->Writer() != nullptr) {
+      auto put_st = raw_engine->Writer()->KvPut(Constant::kStoreMetaCF, kv);
+      if (!put_st.ok()) {
+        DINGO_LOG(ERROR) << fmt::format("[region.meta][region({})] persist txn GC safe point {} failed: {}", Id(),
+                                        target_sp, put_st.error_str());
+        return put_st;
+      }
+    } else if (meta_writer != nullptr) {
+      if (!meta_writer->Put(std::make_shared<pb::common::KeyValue>(kv))) {
+        return butil::Status(pb::error::Errno::EINTERNAL, "MetaWriter::Put txn GC safe point failed");
+      }
+    } else if (raw_engine != nullptr || meta_reader != nullptr) {
+      return butil::Status(pb::error::Errno::EINTERNAL, "no writable backend for txn GC safe point persistence");
+    }
+  }
+  MarkTxnGcSafePointRecoveryFailed(false);
+  UpdateTxnGcSafePointTs(target_sp);
+  return butil::Status::OK();
+}
+
+bool Region::RecoverTxnGcSafePointTs(std::shared_ptr<RawEngine> raw_engine, MetaReaderPtr meta_reader) {
+  if (Id() <= 0) {
+    return true;
+  }
+  // Prefer an explicit meta_reader/raw_engine provided by the caller (e.g., StoreRegionMeta::meta_reader_) before
+  // falling back to global Server singletons.
+  if (raw_engine == nullptr && meta_reader == nullptr) {
+    raw_engine = Server::GetInstance().TryGetRawEngine(GetRawEngineType());
+    if (raw_engine == nullptr) {
+      meta_reader = Server::GetInstance().TryGetMetaReader();
+    }
+  }
+
+  const std::string meta_key = GenTxnGcSafePointMetaKey(Id());
+  auto handle_read_result = [&](const butil::Status& get_st, const std::string& raw_val,
+                                const char* src_name) -> bool {
+    if (get_st.error_code() == pb::error::Errno::EKEY_NOT_FOUND) {
+      // Legacy / newly-created region with no persisted GC safe point record yet.
+      MarkTxnGcSafePointRecoveryFailed(false);
+      return true;
+    }
+    if (!get_st.ok()) {
+      MarkTxnGcSafePointRecoveryFailed(true);
+      DINGO_LOG(ERROR) << fmt::format("[region.meta][region({})] {} read txn GC safe point failed: {}", Id(), src_name,
+                                      get_st.error_str());
+      return false;
+    }
+    // Distinguish confirmed "0" (parsed == 0, valid) from empty "" or malformed bytes (invalid corruption).
+    int64_t parsed = 0;
+    if (!ParseTxnGcSafePointValue(raw_val, parsed)) {
+      MarkTxnGcSafePointRecoveryFailed(true);
+      DINGO_LOG(ERROR) << fmt::format("[region.meta][region({})] invalid {} txn GC safe point: {}", Id(), src_name,
+                                      Helper::StringToHex(raw_val));
+      return false;
+    }
+    MarkTxnGcSafePointRecoveryFailed(false);
+    UpdateTxnGcSafePointTs(parsed);
+    return true;
+  };
+
+  if (meta_reader != nullptr) {
+    std::string raw_val;
+    auto get_st = meta_reader->GetRaw(meta_key, raw_val);
+    return handle_read_result(get_st, raw_val, "meta_reader");
+  }
+  if (raw_engine != nullptr && raw_engine->Reader() != nullptr) {
+    std::string raw_val;
+    auto get_st = raw_engine->Reader()->KvGet(Constant::kStoreMetaCF, meta_key, raw_val);
+    return handle_read_result(get_st, raw_val, "raw_engine");
+  }
+  return true;
+}
+
+butil::Status Region::ValidateNewLockGcSafePoint(int64_t start_ts) {
+  if (HasTxnGcSafePointRecoveryFailed()) {
+    std::string msg = fmt::format(
+        "region {} physical GC safe point recovery failed or metadata is corrupted; refusing new lock creation", Id());
+    return butil::Status(pb::error::Errno::EINTERNAL, msg);
+  }
+  const int64_t region_sp = TxnGcSafePointTs();
+  if (region_sp > 0 && start_ts <= region_sp) {
+    std::string msg =
+        fmt::format("start_ts {} <= physical GC safe_point_ts {} on region {}", start_ts, region_sp, Id());
+    return butil::Status(pb::error::Errno::EILLEGAL_PARAMTETERS, msg);
+  }
+  auto store_meta_manager = Server::GetInstance().GetStoreMetaManager();
+  if (store_meta_manager != nullptr && store_meta_manager->GetStoreRegionMeta() != nullptr &&
+      store_meta_manager->GetStoreRegionMeta()->GetRegion(Id()).get() == this) {
+    auto gc_sp_mgr = store_meta_manager->GetGCSafePointManager();
+    if (gc_sp_mgr != nullptr) {
+      const int64_t tenant_id = TenantId();
+      auto sp_obj = gc_sp_mgr->FindSafePoint(tenant_id);
+      if (sp_obj == nullptr) {
+        std::string msg = fmt::format(
+            "authoritative GC safe point for tenant {} on region {} is not initialized yet, please retry later",
+            tenant_id, Id());
+        return butil::Status(pb::error::Errno::EREGION_UNAVAILABLE, msg);
+      }
+      const int64_t tenant_sp = sp_obj->GetGcFlagAndSafePointTs().second;
+      if (tenant_sp < 0) {
+        std::string msg = fmt::format("invalid negative GC safe_point_ts {} for tenant {} on region {}", tenant_sp,
+                                      tenant_id, Id());
+        return butil::Status(pb::error::Errno::EREGION_UNAVAILABLE, msg);
+      }
+      if (tenant_sp > 0 && start_ts <= tenant_sp) {
+        std::string msg = fmt::format("start_ts {} <= confirmed tenant({}) GC safe_point_ts {} on region {}", start_ts,
+                                      tenant_id, tenant_sp, Id());
+        return butil::Status(pb::error::Errno::EILLEGAL_PARAMTETERS, msg);
+      }
+    }
+  }
+  return butil::Status::OK();
+}
+
+butil::Status Region::BeginTxnLockCreateWrite(int64_t start_ts) {
+  if (start_ts <= 0) {
+    return butil::Status::OK();
+  }
+  BAIDU_SCOPED_LOCK(gc_fence_mutex_);
+  auto st = ValidateNewLockGcSafePoint(start_ts);
+  if (!st.ok()) {
+    return st;
+  }
+  inflight_lock_create_ts_.insert(start_ts);
+  return butil::Status::OK();
+}
+
+void Region::EndTxnLockCreateWrite(int64_t start_ts) {
+  if (start_ts <= 0) {
+    return;
+  }
+  BAIDU_SCOPED_LOCK(gc_fence_mutex_);
+  auto it = inflight_lock_create_ts_.find(start_ts);
+  if (it != inflight_lock_create_ts_.end()) {
+    inflight_lock_create_ts_.erase(it);
+  }
+  bthread_cond_broadcast(&gc_fence_cond_);
+}
+
+butil::Status Region::PrepareGcSnapshotWithFence(std::shared_ptr<RawEngine> raw_engine, int64_t safe_point_ts,
+                                                 std::shared_ptr<Snapshot>& snapshot_out) {
+  snapshot_out.reset();
+  if (raw_engine == nullptr) {
+    return butil::Status(pb::error::Errno::EINTERNAL, "raw_engine is nullptr");
+  }
+  BAIDU_SCOPED_LOCK(gc_fence_mutex_);
+  auto persist_st = PersistTxnGcSafePointTs(raw_engine, safe_point_ts);
+  if (!persist_st.ok()) {
+    return persist_st;
+  }
+  while (!inflight_lock_create_ts_.empty() && *inflight_lock_create_ts_.begin() <= safe_point_ts) {
+    bthread_cond_wait(&gc_fence_cond_, &gc_fence_mutex_);
+  }
+  snapshot_out = raw_engine->GetSnapshot();
+  if (snapshot_out == nullptr) {
+    return butil::Status(pb::error::Errno::EINTERNAL, "get gc snapshot failed");
+  }
+  return butil::Status::OK();
 }
 
 pb::common::RawEngine Region::GetRawEngineType() {
@@ -861,7 +1119,10 @@ bool StoreRegionMeta::Init() {
   DINGO_LOG(INFO) << "[region.meta] Init store region meta num: " << kvs.size();
 
   if (!kvs.empty()) {
-    TransformFromKv(kvs);
+    if (!LoadRegionsFromKv(kvs)) {
+      DINGO_LOG(ERROR) << "[region.meta] Init failed because one or more regions failed metadata/GC safe point recovery";
+      return false;
+    }
   }
   return true;
 }
@@ -874,6 +1135,12 @@ void StoreRegionMeta::AddRegion(store::RegionPtr region) {
     return;
   }
 
+  if (!region->RecoverTxnGcSafePointTs(nullptr, meta_reader_)) {
+    DINGO_LOG(ERROR) << fmt::format(
+        "[region.meta][region({})] failed to recover persisted txn GC safe point in AddRegion; quarantining to STANDBY",
+        region->Id());
+    region->SetState(pb::common::StoreRegionState::STANDBY);
+  }
   region->AppendHistoryState(pb::common::StoreRegionState::NEW);
   regions_.Put(region->Id(), region);
 
@@ -900,6 +1167,12 @@ void StoreRegionMeta::UpdateRegion(store::RegionPtr region) {
 
 void StoreRegionMeta::UpdateState(store::RegionPtr region, pb::common::StoreRegionState new_state) {
   assert(region != nullptr);
+  if (new_state == pb::common::StoreRegionState::NORMAL && region->HasTxnGcSafePointRecoveryFailed()) {
+    DINGO_LOG(ERROR) << fmt::format(
+        "[region.meta][region({})] refuse transition to NORMAL while txn GC safe point recovery is failed",
+        region->Id());
+    return;
+  }
 
   bool successed = false;
   auto cur_state = region->State();
@@ -1019,7 +1292,97 @@ void StoreRegionMeta::UpdateEpochVersionAndRange(store::RegionPtr region, int64_
                                  trace, version, Helper::RangeToString(range));
 
   region->SetEpochVersionAndRange(version, range);
-  meta_writer_->Put(TransformToKv(region));
+  if (meta_writer_ != nullptr) {
+    meta_writer_->Put(TransformToKv(region));
+  }
+}
+
+bool StoreRegionMeta::UpdateEpochVersionRangeAndTxnGcSafePoint(store::RegionPtr region, int64_t version,
+                                                               const pb::common::Range& range,
+                                                               int64_t min_txn_gc_safe_point_ts,
+                                                               const std::string& trace) {
+  if (region == nullptr) {
+    return false;
+  }
+  if (min_txn_gc_safe_point_ts < 0) {
+    DINGO_LOG(ERROR) << fmt::format("[region.meta][region({})][trace({})] negative min_txn_gc_safe_point_ts {}",
+                                    region->Id(), trace, min_txn_gc_safe_point_ts);
+    return false;
+  }
+
+  const std::string sp_meta_key = store::Region::GenTxnGcSafePointMetaKey(region->Id());
+  int64_t persisted_sp = 0;
+  bool has_persisted_sp = false;
+  auto reader = (meta_reader_ != nullptr) ? meta_reader_ : Server::GetInstance().TryGetMetaReader();
+  if (reader != nullptr) {
+    std::string raw_sp;
+    auto get_st = reader->GetRaw(sp_meta_key, raw_sp);
+    if (get_st.ok()) {
+      if (!store::Region::ParseTxnGcSafePointValue(raw_sp, persisted_sp)) {
+        region->MarkTxnGcSafePointRecoveryFailed(true);
+        DINGO_LOG(ERROR) << fmt::format(
+            "[region.meta][region({})][trace({})] corrupted persisted txn GC safe point during epoch/range update",
+            region->Id(), trace);
+        return false;
+      }
+      has_persisted_sp = true;
+    } else if (get_st.error_code() != pb::error::Errno::EKEY_NOT_FOUND) {
+      DINGO_LOG(ERROR) << fmt::format(
+          "[region.meta][region({})][trace({})] read persisted txn GC safe point failed: {}", region->Id(), trace,
+          get_st.error_str());
+      return false;
+    }
+  }
+
+  const int64_t target_sp = std::max({min_txn_gc_safe_point_ts, region->TxnGcSafePointTs(), persisted_sp});
+  pb::store_internal::Region staged_inner = region->InnerRegion();
+  const bool should_update_epoch_range = (version > staged_inner.definition().epoch().version());
+  if (should_update_epoch_range) {
+    staged_inner.mutable_definition()->mutable_epoch()->set_version(version);
+    *(staged_inner.mutable_definition()->mutable_range()) = range;
+  }
+
+  auto writer = (meta_writer_ != nullptr) ? meta_writer_ : Server::GetInstance().TryGetMetaWriter();
+  std::vector<pb::common::KeyValue> batch_kvs;
+  if (should_update_epoch_range) {
+    pb::common::KeyValue region_kv;
+    region_kv.set_key(GenKey(region->Id()));
+    region_kv.set_value(staged_inner.SerializeAsString());
+    batch_kvs.push_back(std::move(region_kv));
+  }
+  if (target_sp > persisted_sp || (target_sp > 0 && !has_persisted_sp)) {
+    pb::common::KeyValue sp_kv;
+    sp_kv.set_key(sp_meta_key);
+    sp_kv.set_value(std::to_string(target_sp));
+    batch_kvs.push_back(std::move(sp_kv));
+  }
+
+  if (!batch_kvs.empty()) {
+    if (writer == nullptr) {
+      DINGO_LOG(ERROR) << fmt::format(
+          "[region.meta][region({})][trace({})] meta_writer is nullptr when persisting epoch({})/range/safe_point({})",
+          region->Id(), trace, version, target_sp);
+      return false;
+    }
+    if (!writer->Put(batch_kvs)) {
+      DINGO_LOG(ERROR) << fmt::format(
+          "[region.meta][region({})][trace({})] atomic persist of epoch({})/range({}) and txn GC safe point({}) failed",
+          region->Id(), trace, version, Helper::RangeToString(range), target_sp);
+      return false;
+    }
+  }
+
+  // Publish the floor into memory BEFORE publishing the new/expanded range so no request can observe the new range
+  // with a lower GC safe point floor.
+  region->MarkTxnGcSafePointRecoveryFailed(false);
+  region->UpdateTxnGcSafePointTs(target_sp);
+  if (should_update_epoch_range) {
+    DINGO_LOG(INFO) << fmt::format(
+        "[region.meta][region({})][trace({})] atomically persisted & publishing epoch({}), range({}), txn_gc_sp({})",
+        region->Id(), trace, version, Helper::RangeToString(range), target_sp);
+    region->SetEpochVersionAndRange(version, range);
+  }
+  return true;
 }
 
 void StoreRegionMeta::UpdateSnapshotEpochVersion(store::RegionPtr region, int64_t version, const std::string& trace) {
@@ -1149,16 +1512,28 @@ std::shared_ptr<pb::common::KeyValue> StoreRegionMeta::TransformToKv(std::any ob
   return kv;
 }
 
-void StoreRegionMeta::TransformFromKv(const std::vector<pb::common::KeyValue>& kvs) {
+bool StoreRegionMeta::LoadRegionsFromKv(const std::vector<pb::common::KeyValue>& kvs) {
+  bool all_ok = true;
   for (const auto& kv : kvs) {
     int64_t region_id = ParseRegionId(kv.key());
     auto region = store::Region::New(region_id);
     region->DeSerialize(kv.value());
-    region->Recover();
+    const bool sp_ok = region->RecoverTxnGcSafePointTs(nullptr, meta_reader_);
+    const bool rec_ok = sp_ok && region->Recover();
+    if (!sp_ok || !rec_ok) {
+      all_ok = false;
+      region->SetState(pb::common::StoreRegionState::STANDBY);
+      DINGO_LOG(ERROR) << fmt::format(
+          "[region.meta][region({})] recovery failed (gc_sp_ok={}, recover_ok={}); region quarantined in STANDBY",
+          region_id, sp_ok, rec_ok);
+    }
 
     regions_.Put(region_id, region);
   }
+  return all_ok;
 }
+
+void StoreRegionMeta::TransformFromKv(const std::vector<pb::common::KeyValue>& kvs) { LoadRegionsFromKv(kvs); }
 
 bool StoreRaftMeta::Init() {
   std::vector<pb::common::KeyValue> kvs;

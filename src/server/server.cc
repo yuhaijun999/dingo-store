@@ -771,6 +771,11 @@ bool Server::InitCrontabManager() {
       [](void*) { TxnEngineHelper::RegularDoGcHandler(nullptr); },
   });
 
+  if ((GetRole() == pb::common::STORE || GetRole() == pb::common::INDEX || GetRole() == pb::common::DOCUMENT) &&
+      coordinator_interaction_ != nullptr && store_meta_manager_ != nullptr) {
+    TxnEngineHelper::RegularUpdateSafePointTsHandler(nullptr);
+  }
+
   if (FLAGS_enable_balance_leader) {
     // Add balance leader crontab
     FLAGS_balance_leader_interval_s =
@@ -1058,6 +1063,33 @@ std::shared_ptr<RawEngine> Server::GetRawEngine(pb::common::RawEngine type) {
   CHECK(raft_engine_ != nullptr) << "raw engine is nullptr.";
   return raft_engine_->GetRawEngine(type);
 }
+
+namespace {
+
+bool IsRawEngineOpen(const std::shared_ptr<RawEngine>& raw_engine) {
+  return raw_engine != nullptr && raw_engine->Reader() != nullptr;
+}
+
+}  // namespace
+
+std::shared_ptr<RawEngine> Server::TryGetRawEngine(pb::common::RawEngine type) {
+  if (raft_engine_ != nullptr) {
+    auto eng = raft_engine_->GetRawEngine(type);
+    if (IsRawEngineOpen(eng)) {
+      return eng;
+    }
+  }
+  if (mono_engine_ != nullptr) {
+    auto eng = mono_engine_->GetRawEngine(type);
+    if (IsRawEngineOpen(eng)) {
+      return eng;
+    }
+  }
+  if (type == pb::common::RAW_ENG_ROCKSDB && IsRawEngineOpen(rocks_raw_engine_)) {
+    return rocks_raw_engine_;
+  }
+  return nullptr;
+}
 std::shared_ptr<Engine> Server::GetEngine(pb::common::StorageEngine store_engine_type) {
   if (store_engine_type == pb::common::StorageEngine::STORE_ENG_RAFT_STORE) {
     CHECK(raft_engine_ != nullptr) << "raft engine is nullptr.";
@@ -1086,8 +1118,22 @@ std::shared_ptr<MetaReader> Server::GetMetaReader() {
   return meta_reader_;
 }
 
+std::shared_ptr<MetaReader> Server::TryGetMetaReader() {
+  if (meta_reader_ == nullptr || (rocks_raw_engine_ != nullptr && rocks_raw_engine_->Reader() == nullptr)) {
+    return nullptr;
+  }
+  return meta_reader_;
+}
+
 std::shared_ptr<MetaWriter> Server::GetMetaWriter() {
   CHECK(meta_writer_ != nullptr) << "meta writer is nullptr.";
+  return meta_writer_;
+}
+
+std::shared_ptr<MetaWriter> Server::TryGetMetaWriter() {
+  if (meta_writer_ == nullptr || (rocks_raw_engine_ != nullptr && rocks_raw_engine_->Writer() == nullptr)) {
+    return nullptr;
+  }
   return meta_writer_;
 }
 

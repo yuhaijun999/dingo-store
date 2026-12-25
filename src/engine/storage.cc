@@ -1662,7 +1662,7 @@ butil::Status Storage::TxnPrewrite(std::shared_ptr<Context> ctx, store::RegionPt
                                    const std::vector<int64_t>& pessimistic_checks,
                                    const std::map<int64_t, int64_t>& for_update_ts_checks,
                                    const std::map<int64_t, std::string>& lock_extra_datas,
-                                   const std::vector<std::string>& secondaries) {
+                                   const std::vector<std::string>& secondaries, bool use_async_commit) {
   auto status = ValidateLeader(region);
   if (BAIDU_UNLIKELY(!status.ok())) {
     return status;
@@ -1671,13 +1671,13 @@ butil::Status Storage::TxnPrewrite(std::shared_ptr<Context> ctx, store::RegionPt
   DINGO_LOG(DEBUG) << "TxnPrewrite mutations size : " << mutations.size()
                    << " primary_lock : " << Helper::StringToHex(primary_lock) << " start_ts : " << start_ts
                    << " lock_ttl : " << lock_ttl << " txn_size : " << txn_size << " try_one_pc : " << try_one_pc
-                   << " max_commit_ts : " << max_commit_ts;
+                   << " max_commit_ts : " << max_commit_ts << " use_async_commit : " << use_async_commit;
 
   auto writer = GetEngineTxnWriter(ctx->StoreEngineType(), ctx->RawEngineType());
 
-  status =
-      writer->TxnPrewrite(ctx, region, mutations, primary_lock, start_ts, lock_ttl, txn_size, try_one_pc, min_commit_ts,
-                          max_commit_ts, pessimistic_checks, for_update_ts_checks, lock_extra_datas, secondaries);
+  status = writer->TxnPrewrite(ctx, region, mutations, primary_lock, start_ts, lock_ttl, txn_size, try_one_pc,
+                               min_commit_ts, max_commit_ts, pessimistic_checks, for_update_ts_checks, lock_extra_datas,
+                               secondaries, use_async_commit);
   if (BAIDU_UNLIKELY(!status.ok())) {
     return status;
   }

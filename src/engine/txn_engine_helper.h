@@ -94,8 +94,8 @@ class TxnIterator {
   std::string GetLastWriteKey() { return last_write_key_; }
 
   static butil::Status GetUserValueInWriteIter(std::shared_ptr<Iterator> write_iter, RawEngine::ReaderPtr reader,
-                                               pb::store::IsolationLevel isolation_level, int64_t seek_ts,
-                                               int64_t start_ts, const std::string &user_key,
+                                               SnapshotPtr snapshot, pb::store::IsolationLevel isolation_level,
+                                               int64_t seek_ts, int64_t start_ts, const std::string &user_key,
                                                std::string &last_write_key, bool &is_value_found,
                                                std::string &user_value);
   static std::string GetUserKey(std::shared_ptr<Iterator> write_iter);
@@ -130,6 +130,10 @@ using TxnIteratorPtr = std::shared_ptr<TxnIterator>;
 
 class TxnEngineHelper {
  public:
+  static bool WriteInfoHasOverlappedRollback(const pb::store::WriteInfo &write_info);
+  static void SetWriteInfoOverlappedRollback(pb::store::WriteInfo &write_info, bool has_overlapped_rollback);
+  static butil::Status ValidateDecodedWritePayload(int64_t write_ts, const pb::store::WriteInfo &write_info);
+
   static bool CheckLockConflict(const pb::store::LockInfo &lock_info, pb::store::IsolationLevel isolation_level,
                                 int64_t start_ts, const std::set<int64_t> &resolved_locks,
                                 pb::store::TxnResultInfo &txn_result_info);
@@ -161,6 +165,16 @@ class TxnEngineHelper {
                                   std::vector<std::string> &keys_to_rollback_without_data,
                                   std::vector<std::string> &keys_miss_lock_to_rollback, int64_t start_ts);
 
+  static butil::Status DoRollbackWithOrphanCleanup(
+      RawEnginePtr raw_engine, std::shared_ptr<Engine> raft_engine, std::shared_ptr<Context> ctx,
+      std::vector<std::string> &keys_to_rollback_with_data,
+      std::vector<std::string> &keys_to_rollback_without_data,
+      std::vector<std::string> &keys_miss_lock_to_rollback,
+      const std::vector<std::string> &keys_to_delete_orphan_lock, int64_t start_ts);
+
+  static butil::Status DoDeleteOrphanLocks(std::shared_ptr<Engine> raft_engine, std::shared_ptr<Context> ctx,
+                                           const std::vector<std::string> &keys_to_delete_lock);
+
   static butil::Status MarkRollBackOnMissingLock(RawEnginePtr raw_engine, std::shared_ptr<Engine> raft_engine,
                                                  std::shared_ptr<Context> ctx, std::string primary_key,
                                                  int64_t start_ts);
@@ -186,7 +200,8 @@ class TxnEngineHelper {
                                 const std::vector<int64_t> &pessimistic_checks,
                                 const std::map<int64_t, int64_t> &for_update_ts_checks,
                                 const std::map<int64_t, std::string> &lock_extra_datas,
-                                const std::vector<std::string> &secondaries);
+                                const std::vector<std::string> &secondaries,
+                                bool use_async_commit = false);
 
   static butil::Status Commit(RawEnginePtr raw_engine, std::shared_ptr<Engine> engine, std::shared_ptr<Context> ctx,
                               store::RegionPtr region, int64_t start_ts, int64_t commit_ts,
@@ -272,7 +287,8 @@ class TxnEngineHelper {
   static butil::Status CheckLockForTxnGc(RawEngine::ReaderPtr reader, std::shared_ptr<Snapshot> snapshot,
                                          const std::string &start_key, const std::string &end_key,
                                          int64_t safe_point_ts, int64_t region_id, int64_t tenant_id,
-                                         pb::common::RegionType type);
+                                         pb::common::RegionType type,
+                                         std::shared_ptr<GCSafePoint> gc_safe_point = nullptr);
 
   static butil::Status RaftEngineWriteForTxnGc(std::shared_ptr<Engine> raft_engine, std::shared_ptr<Context> ctx,
                                                const std::vector<std::string> &kv_deletes_lock,
@@ -313,7 +329,9 @@ class TxnEngineHelper {
                                            std::vector<std::string> &kv_deletes_write,                   // NOLINT
                                            std::string &lock_start_key,                                  // NOLINT
                                            std::string &lock_end_key, std::string &last_lock_start_key,  // NOLINT
-                                           std::string &last_lock_end_key);                              // NOLINT
+                                           std::string &last_lock_end_key,                               // NOLINT
+                                           std::shared_ptr<GCSafePoint> gc_safe_point = nullptr,
+                                           bool *stopped_out = nullptr);
 #if WITH_VECTOR_INDEX_USE_DOCUMENT_SPEEDUP
   static butil::Status DoFinalWorkForNonTxnGc(std::shared_ptr<Engine> raft_engine, std::shared_ptr<Context> ctx,
                                               int64_t tenant_id, pb::common::RegionType type,
@@ -321,29 +339,34 @@ class TxnEngineHelper {
                                               std::vector<std::string> &kv_deletes_scalar,
                                               std::vector<std::string> &kv_deletes_table,
                                               std::vector<std::string> &kv_deletes_scalar_speedup,
-                                              std::vector<std::string> &kv_deletes_use_document);
+                                              std::vector<std::string> &kv_deletes_use_document,
+                                              std::shared_ptr<GCSafePoint> gc_safe_point = nullptr,
+                                              bool *stopped_out = nullptr);
 #else
   static butil::Status DoFinalWorkForNonTxnGc(std::shared_ptr<Engine> raft_engine, std::shared_ptr<Context> ctx,
                                               int64_t tenant_id, pb::common::RegionType type,
                                               std::vector<std::string> &kv_deletes_default,
                                               std::vector<std::string> &kv_deletes_scalar,
                                               std::vector<std::string> &kv_deletes_table,
-                                              std::vector<std::string> &kv_deletes_scalar_speedup);
+                                              std::vector<std::string> &kv_deletes_scalar_speedup,
+                                              std::shared_ptr<GCSafePoint> gc_safe_point = nullptr,
+                                              bool *stopped_out = nullptr);
 #endif
 
   static void RegularUpdateSafePointTsHandler(void *arg);
   static void RegularDoGcHandler(void *arg);
 
   static int64_t GenFinalMinCommitTs(store::RegionPtr region, pb::store::LockInfo &lock_info, std::string key,
-                                     int64_t start_ts, int64_t for_update_ts, int64_t max_commit_ts);
+                                     int64_t start_ts, int64_t for_update_ts, int64_t max_commit_ts,
+                                     int64_t latest_commit_ts = 0);
 
   static butil::Status GenPrewriteDataAndLock(
       store::RegionPtr region, const pb::store::Mutation &mutation, const pb::store::LockInfo &prev_lock_info,
       const pb::store::WriteInfo &write_info, const std::string &primary_lock, int64_t start_ts, int64_t for_update_ts,
       int64_t lock_ttl, int64_t txn_size, const std::string &lock_extra_data, int64_t min_commit_ts,
-      int64_t max_commit_ts, bool need_check_pessimistic_lock, bool &try_one_pc, bool &use_async_commit,
-      const std::vector<std::string> &secondaries, std::vector<pb::common::KeyValue> &kv_puts_data,
-      std::vector<pb::common::KeyValue> &kv_puts_lock,
+      int64_t max_commit_ts, int64_t latest_commit_ts, bool need_check_pessimistic_lock, bool &try_one_pc,
+      bool &use_async_commit, const std::vector<std::string> &secondaries,
+      std::vector<pb::common::KeyValue> &kv_puts_data, std::vector<pb::common::KeyValue> &kv_puts_lock,
       std::vector<std::tuple<std::string, std::string, pb::store::LockInfo, bool>> &locks_for_1pc,
       int64_t &final_min_commit_ts);
 
@@ -352,8 +375,8 @@ class TxnEngineHelper {
       std::vector<std::tuple<std::string, std::string, pb::store::LockInfo, bool>> &locks_for_1pc);
 
   static butil::Status OnePCommit(
-      std::shared_ptr<Engine> raft_engine, std::shared_ptr<Context> ctx, store::RegionPtr region, int64_t start_ts,
-      int64_t final_commit_ts,
+      RawEnginePtr raw_engine, std::shared_ptr<Engine> raft_engine, std::shared_ptr<Context> ctx,
+      store::RegionPtr region, int64_t start_ts, int64_t final_commit_ts,
       std::vector<std::tuple<std::string, std::string, pb::store::LockInfo, bool>> &locks_for_1pc,
       std::vector<pb::common::KeyValue> &kv_puts_data);
   static butil::Status DoPreWrite(std::shared_ptr<Engine> raft_engine, std::shared_ptr<Context> ctx, int64_t region_id,
